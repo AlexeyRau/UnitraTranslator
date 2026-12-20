@@ -1,0 +1,10 @@
+.runtime/
+.venv/
+models/
+original/
+preferences.json
+__pycache__/
+*.py[cod]
+*.log
+*.part
+.env

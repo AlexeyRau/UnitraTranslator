@@ -1,0 +1,10 @@
+faster-whisper==1.2.1
+ctranslate2==4.9.4
+sentencepiece==0.2.3
+soundcard==0.4.6
+numpy==2.5.5
+av==16.1.0
+pillow==13.0.0
+winsdk==1.0.0b10
+comtypes==1.5.0
+onnxruntime==1.32.0

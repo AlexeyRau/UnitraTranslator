@@ -1,0 +1,384 @@
+"""Unitra — игровые субтитры для Windows."""
+import ctypes
+import json
+from pathlib import Path
+import queue
+import threading
+import time
+import tkinter as tk
+from tkinter import ttk, messagebox
+import audio
+from streaming import Worker
+from vad import Segmenter
+
+FONT = "Segoe UI"
+BG, CARD, FG, DIM, ACCENT = "#10151e", "#1a2331", "#f0f5ff", "#abbcd2", "#62e5bf"
+CONFIG = Path(__file__).with_name("preferences.json")
+LANGS = {"Авто": None, "Английский": "en", "Немецкий": "de", "Французский": "fr",
+         "Испанский": "es", "Португальский": "pt", "Итальянский": "it", "Польский": "pl",
+         "Турецкий": "tr", "Украинский": "uk", "Китайский": "zh", "Японский": "ja",
+         "Корейский": "ko", "Арабский": "ar", "Чешский": "cs", "Нидерландский": "nl",
+         "Шведский": "sv", "Финский": "fi", "Вьетнамский": "vi", "Румынский": "ro",
+         "Индонезийский": "id", "Тайский": "th", "Венгерский": "hu"}
+
+
+class Overlay(tk.Toplevel):
+    def __init__(self, root):
+        super().__init__(root, bg=BG)
+        self.withdraw()
+        self.overrideredirect(True)
+        self.attributes("-topmost", True)
+        self.attributes("-alpha", 0.9)
+        self.width = min(960, self.winfo_screenwidth()-40)
+        self.label = tk.Label(self, bg=BG, fg=FG, font=(FONT, 18, "bold"),
+                              padx=20, pady=12, wraplength=self.width-40)
+        self.label.pack(fill="both")
+        self.timer = None
+
+    def show(self, text):
+        self.label.config(text=text)
+        self.update_idletasks()
+        x = (self.winfo_screenwidth()-self.width)//2
+        y = max(0, self.winfo_screenheight()-self.winfo_reqheight()-110)
+        self.geometry(f"{self.width}x{self.winfo_reqheight()}+{x}+{y}")
+        u = ctypes.windll.user32
+        hwnd = u.GetParent(self.winfo_id()) or self.winfo_id()
+        u.SetWindowLongW(hwnd, -20, u.GetWindowLongW(hwnd, -20) | 0x08080020)
+        self.deiconify()
+        if self.timer:
+            self.after_cancel(self.timer)
+        self.timer = self.after(min(12000, max(4500, len(text)*75)), self.withdraw)
+
+
+def speak(text, stop, busy, events):
+    initialized = False
+    try:
+        import comtypes
+        import comtypes.client
+        comtypes.CoInitialize()
+        initialized = True
+        voice = comtypes.client.CreateObject("SAPI.SpVoice", dynamic=True)
+        voices = voice.GetVoices("Language=419")
+        if not voices.Count:
+            raise RuntimeError("Установите русский голос SAPI в Windows")
+        voice.Voice = voices.Item(0)
+        voice.Speak(text, 17)  # asynchronous plain text
+        while not voice.WaitUntilDone(60):
+            if stop.is_set():
+                voice.Speak("", 3)
+                break
+        time.sleep(0.18)
+    except Exception as exc:
+        events.put((stop, "warning", f"Озвучка недоступна: {exc}"))
+    finally:
+        busy.clear()
+        if initialized:
+            comtypes.CoUninitialize()
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        root.title("Unitra  •  Игровой переводчик")
+        root.configure(bg=BG, padx=24, pady=20)
+        root.geometry("800x600")
+        root.minsize(680, 500)
+        self.overlay = Overlay(root)
+        self.events = queue.Queue()
+        self.worker = Worker(self.events)
+        self.token = None
+        self.busy = threading.Event()
+        self.level = 0
+        self.loaded = False
+        try:
+            prefs = json.loads(CONFIG.read_text("utf8"))
+        except (OSError, ValueError):
+            prefs = {}
+        self.show_subs = tk.BooleanVar(value=prefs.get("overlay", True))
+        self.voice = tk.BooleanVar(value=False)
+
+        def row():
+            f = tk.Frame(root, bg=BG)
+            f.pack(fill="x", pady=5)
+            return f
+
+        def button(parent, title, action, primary=False):
+            b = tk.Button(parent, text=title, command=action, relief="flat", cursor="hand2",
+                          bg=ACCENT if primary else CARD, fg=BG if primary else FG,
+                          padx=14, pady=6, font=(FONT, 10, "bold"))
+            b.pack(side="left", padx=(0, 8))
+            return b
+
+        def label(parent, text, size=10, color=DIM):
+            l = tk.Label(parent, text=text, bg=BG, fg=color, font=(FONT, size))
+            l.pack(side="left", padx=(0, 10))
+            return l
+
+        header = row()
+        label(header, "Unitra", 21, ACCENT)
+        label(header, "Игровые субтитры   /   Перевод на русский", 12, FG)
+        label(row(), "Выберите наушники или динамики, в которые выводится голосовой чат.")
+        f = row()
+        self.output = ttk.Combobox(f, state="readonly", font=(FONT, 11))
+        self.output.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        self.refresh = button(f, "Обновить", self.scan)
+        f = row()
+        label(f, "Язык")
+        self.lang = ttk.Combobox(f, values=list(LANGS), width=15, state="readonly", font=(FONT, 10))
+        self.lang.pack(side="left")
+        self.lang.set(prefs.get("lang") if prefs.get("lang") in LANGS else "Авто")
+        for title, var in [("Поверх игры", self.show_subs), ("Озвучка RU", self.voice)]:
+            tk.Checkbutton(f, text=title, variable=var, bg=BG, fg=FG, activebackground=BG,
+                           activeforeground=FG, selectcolor=CARD, font=(FONT, 10),
+                           command=self.options).pack(side="left", padx=8)
+        button(f, "Пример", lambda: self.overlay.show("Осторожно! За дверью два противника."))
+        f = row()
+        self.start = button(f, "Начать перевод", self.toggle, True)
+        self.start.config(state="disabled")
+        self.meter = ttk.Progressbar(f, length=100)
+        self.meter.pack(side="left", padx=8)
+        self.status = label(f, "Загрузка локальных моделей…", 10, ACCENT)
+        self.status.config(wraplength=365, justify="left")
+        f = row()
+        self.entry = ttk.Entry(f, font=(FONT, 11))
+        self.entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.entry.bind("<Return>", lambda e: self.manual())
+        self.chat = button(f, "Перевести текст", self.manual)
+        self.screen = button(f, "Область экрана", self.pick)
+        self.chat.config(state="disabled")
+        self.screen.config(state="disabled")
+        label(row(), "Для текста и экрана «Авто» означает английский. История хранится до закрытия.")
+        self.history = tk.Text(root, bg=CARD, fg=FG, relief="flat", font=(FONT, 13),
+                               wrap="word", padx=16, pady=12, state="disabled", height=5)
+        self.history.pack(fill="both", expand=True)
+        self.history.tag_config("source", foreground=DIM, font=(FONT, 10))
+        self.scan(prefs.get("device"))
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        self.worker.start()
+        self.pump()
+
+    def scan(self, preferred=None):
+        try:
+            self.devices = audio.devices()
+        except Exception as exc:
+            self.devices = []
+            self.status.config(text=str(exc))
+        self.output["values"] = [f"{i+1}. {d.name}" for i, d in enumerate(self.devices)]
+        if self.devices:
+            self.output.current(next((i for i,d in enumerate(self.devices) if d.id == preferred), 0))
+        else:
+            self.output.set("")
+            self.status.config(text="Нет доступных выходов Windows")
+        self.start.config(state="normal" if self.loaded and self.devices else "disabled")
+
+    def options(self):
+        if not self.show_subs.get():
+            self.overlay.withdraw()
+        if self.voice.get():
+            self.status.config(text="Во время озвучки захват приостанавливается")
+
+    def toggle(self):
+        if self.token:
+            self.token.set()
+            self.token = None
+            self.start.config(text="Начать перевод")
+            self.status.config(text="Остановлено")
+            self.lang.config(state="readonly")
+            self.output.config(state="readonly")
+            self.refresh.config(state="normal")
+            self.overlay.withdraw()
+            self.level = 0
+            return
+        token = self.token = threading.Event()
+        endpoint = self.devices[self.output.current()].id
+        lang = LANGS[self.lang.get()]
+        for control in (self.lang, self.output, self.refresh):
+            control.config(state="disabled")
+        self.start.config(text="Остановить")
+        self.status.config(text="Подключение…")
+
+        def notify(kind, value):
+            self.events.put((token, kind, value))
+
+        def run():
+            try:
+                preview = None
+                if self.accelerated:
+                    preview = lambda a: self.worker.submit(token, a, lang, preview=True)
+                vad = Segmenter(lambda a: self.worker.submit(token, a, lang), preview)
+                def feed(frame):
+                    self.level = min(100, abs(frame).max()*350)
+                    vad.feed(frame * 0 if self.busy.is_set() else frame)
+                audio.capture(endpoint, token, feed, notify)
+            except Exception as exc:
+                notify("error", str(exc))
+        threading.Thread(target=run, daemon=True).start()
+
+    def manual(self, image=None):
+        if not self.loaded:
+            return
+        data = image if image is not None else self.entry.get().strip()
+        if not data:
+            return
+        self.worker.submit(None, data, LANGS[self.lang.get()] or "en")
+
+    def pick(self):
+        from PIL import ImageGrab
+        self.root.withdraw()
+        self.overlay.withdraw()
+        def grab():
+            try:
+                image = ImageGrab.grab(all_screens=True)
+            finally:
+                self.root.deiconify()
+            RegionPicker(self.root, image, self.manual)
+        self.root.after(300, grab)
+
+    def pump(self):
+        self.meter["value"] = self.level
+        while not self.events.empty():
+            token, kind, value = self.events.get()
+            if token and token is not self.token:
+                continue
+            if kind == "loaded":
+                self.loaded = True
+                self.accelerated = value == "CUDA"
+                self.chat.config(state="normal")
+                self.screen.config(state="normal")
+                if self.devices:
+                    self.start.config(state="normal")
+                    self.status.config(text=f"Готово  •  локально  •  {value}")
+            elif kind == "ready":
+                self.status.config(text="Слушаю звук игры")
+            elif kind in ("error", "fatal", "warning"):
+                if kind == "error":
+                    self.toggle()
+                self.status.config(text=value[:150])
+                if kind == "fatal":
+                    messagebox.showerror("Запустите setup.bat", value)
+            elif kind == "preview":
+                if self.show_subs.get():
+                    self.overlay.show(value[2] + " …")
+            elif kind == "result":
+                lang, original, translation = value
+                self.history.config(state="normal")
+                self.history.insert("end", f"{lang.upper()}   {original}\n", "source")
+                self.history.insert("end", translation+"\n\n")
+                if int(self.history.index("end").split(".")[0]) > 650:
+                    self.history.delete("1.0", "4.0")
+                self.history.see("end")
+                self.history.config(state="disabled")
+                if self.show_subs.get():
+                    self.overlay.show(translation)
+                if token:
+                    self.status.config(text=f"Слушаю  •  {lang.upper()} → RU")
+                    if self.voice.get() and not self.busy.is_set():
+                        self.busy.set()
+                        threading.Thread(target=speak, args=(translation, token, self.busy, self.events),
+                                         daemon=True).start()
+        self.root.after(60, self.pump)
+
+    def close(self):
+        if self.token:
+            self.toggle()
+        prefs = dict(lang=self.lang.get(), overlay=self.show_subs.get(),
+                     device=self.devices[self.output.current()].id if self.devices else None)
+        try:
+            CONFIG.write_text(json.dumps(prefs), "utf8")
+        finally:
+            self.root.destroy()
+
+def virtual_screen() -> tuple[int, int, int, int]:
+    try:
+        u = ctypes.windll.user32
+        x, y = u.GetSystemMetrics(76), u.GetSystemMetrics(77)
+        w, h = u.GetSystemMetrics(78), u.GetSystemMetrics(79)
+        if w <= 0 or h <= 0:
+            w, h = u.GetSystemMetrics(0), u.GetSystemMetrics(1)
+            x = y = 0
+        return x, y, w, h
+    except Exception:
+        return 0, 0, 1920, 1080
+
+
+class RegionPicker(tk.Toplevel):
+    def __init__(self, master: tk.Misc, image, on_done) -> None:
+        super().__init__(master)
+        from PIL import Image, ImageTk
+
+        self.on_done = on_done
+        self.image = image
+        self.overrideredirect(True)
+        self.attributes("-topmost", True)
+        x, y, w, h = virtual_screen()
+        self.geometry(f"{w}x{h}+{x}+{y}")
+        self.canvas = tk.Canvas(self, bg="#000000", highlightthickness=0, cursor="crosshair")
+        self.canvas.pack(fill="both", expand=True)
+
+        max_w, max_h = int(w * 0.92), int(h * 0.92)
+        self.scale = min(max_w / image.width, max_h / image.height, 1.0)
+        disp = image.resize(
+            (max(1, int(image.width * self.scale)), max(1, int(image.height * self.scale))),
+            Image.LANCZOS,
+        )
+        self.photo = ImageTk.PhotoImage(disp)
+        self.ox = (w - disp.width) // 2
+        self.oy = (h - disp.height) // 2
+        self.canvas.create_image(self.ox, self.oy, anchor="nw", image=self.photo)
+        self.canvas.create_text(
+            w // 2, 24, text="Выделите область мышью · Esc — отмена",
+            fill="#ffffff", font=(FONT, 12, "bold"),
+        )
+        self.start = None
+        self.rect = None
+        self.canvas.bind("<ButtonPress-1>", self._down)
+        self.canvas.bind("<B1-Motion>", self._drag)
+        self.canvas.bind("<ButtonRelease-1>", self._up)
+        self.bind("<Escape>", lambda e: self._cancel())
+        self.focus_force()
+
+    def _down(self, event) -> None:
+        self.start = (event.x, event.y)
+        if self.rect:
+            self.canvas.delete(self.rect)
+        self.rect = self.canvas.create_rectangle(
+            event.x, event.y, event.x, event.y, outline=ACCENT, width=2
+        )
+
+    def _drag(self, event) -> None:
+        if self.start and self.rect:
+            self.canvas.coords(self.rect, self.start[0], self.start[1], event.x, event.y)
+
+    def _up(self, event) -> None:
+        if not self.start:
+            return
+        x1, y1 = self.start
+        x2, y2 = event.x, event.y
+        if abs(x2 - x1) < 12 or abs(y2 - y1) < 12:
+            self._cancel()
+            return
+        left = (min(x1, x2) - self.ox) / self.scale
+        top = (min(y1, y2) - self.oy) / self.scale
+        right = (max(x1, x2) - self.ox) / self.scale
+        bottom = (max(y1, y2) - self.oy) / self.scale
+        box = (
+            max(0, int(left)),
+            max(0, int(top)),
+            min(self.image.width, int(right)),
+            min(self.image.height, int(bottom)),
+        )
+        if box[2] <= box[0] or box[3] <= box[1]:
+            return self._cancel()
+        crop = self.image.crop(box)
+        self.destroy()
+        self.on_done(crop)
+
+    def _cancel(self) -> None:
+        self.destroy()
+
+
+if __name__ == "__main__":
+    ctypes.windll.user32.SetProcessDPIAware()
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
