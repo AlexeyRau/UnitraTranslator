@@ -1,5 +1,6 @@
 """Unitra — игровые субтитры для Windows."""
 import ctypes
+from ctypes import wintypes as wt
 import json
 from pathlib import Path
 import queue
@@ -22,6 +23,20 @@ LANGS = {"Авто": None, "Английский": "en", "Немецкий": "de
          "Индонезийский": "id", "Тайский": "th", "Венгерский": "hu"}
 
 
+def screens():
+    result = {}
+    callback = ctypes.WINFUNCTYPE(wt.BOOL, wt.HANDLE, wt.HDC, ctypes.POINTER(wt.RECT), wt.LPARAM)
+
+    @callback
+    def collect(handle, dc, rect, data):
+        r = rect.contents
+        result[handle] = (r.left, r.top, r.right - r.left, r.bottom - r.top)
+        return True
+
+    ctypes.windll.user32.EnumDisplayMonitors(None, None, collect, 0)
+    return result
+
+
 class Overlay(tk.Toplevel):
     def __init__(self, root):
         super().__init__(root, bg=BG)
@@ -34,17 +49,56 @@ class Overlay(tk.Toplevel):
                               padx=20, pady=12, wraplength=self.width-40)
         self.label.pack(fill="both")
         self.timer = None
+        self.refresh = None
+        self.monitors = screens()
+        self.monitor = 0
+        self.user = ctypes.windll.user32
+        self.user.MonitorFromWindow.restype = wt.HANDLE
+        self.user.MonitorFromWindow.argtypes = [wt.HWND, wt.DWORD]
+        self.user.GetForegroundWindow.restype = wt.HWND
+        self.user.GetAncestor.restype = wt.HWND
+        self.user.GetAncestor.argtypes = [wt.HWND, wt.UINT]
+        self.user.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int,
+                                           ctypes.c_int, ctypes.c_int, wt.UINT]
+
+    def place_above_game(self):
+        u = self.user
+        active = u.MonitorFromWindow(u.GetForegroundWindow(), 2)
+        if self.monitor:
+            active = list(self.monitors)[self.monitor-1]
+        left, top, sw, sh = self.monitors.get(active, (0, 0, self.winfo_screenwidth(),
+                                                       self.winfo_screenheight()))
+        width = min(960, sw-40)
+        if self.width != width:
+            self.width = width
+            self.label.config(wraplength=width-40)
+        self.update_idletasks()
+        height = self.winfo_reqheight()
+        hwnd = u.GetAncestor(self.winfo_id(), 2)
+        # WS_EX_NOACTIVATE | LAYERED | TRANSPARENT | TOOLWINDOW
+        style = u.GetWindowLongW(hwnd, -20)
+        u.SetWindowLongW(hwnd, -20, style | 0x080800A0)
+        if self.state() == "withdrawn":
+            self.deiconify()
+            self.update_idletasks()
+        # HWND_TOPMOST, SWP_NOACTIVATE | SWP_SHOWWINDOW. Coordinates may be negative.
+        u.SetWindowPos(hwnd, -1, left+(sw-width)//2, top+max(0, sh-height-110),
+                       width, height, 0x0050)
+        self.refresh = self.after(500, self.place_above_game)
+
+    def withdraw(self):
+        for name in ("refresh", "timer"):
+            handle = getattr(self, name, None)
+            if handle:
+                self.after_cancel(handle)
+                setattr(self, name, None)
+        super().withdraw()
 
     def show(self, text):
         self.label.config(text=text)
-        self.update_idletasks()
-        x = (self.winfo_screenwidth()-self.width)//2
-        y = max(0, self.winfo_screenheight()-self.winfo_reqheight()-110)
-        self.geometry(f"{self.width}x{self.winfo_reqheight()}+{x}+{y}")
-        u = ctypes.windll.user32
-        hwnd = u.GetParent(self.winfo_id()) or self.winfo_id()
-        u.SetWindowLongW(hwnd, -20, u.GetWindowLongW(hwnd, -20) | 0x08080020)
-        self.deiconify()
+        if self.refresh:
+            self.after_cancel(self.refresh)
+        self.place_above_game()
         if self.timer:
             self.after_cancel(self.timer)
         self.timer = self.after(min(12000, max(4500, len(text)*75)), self.withdraw)
@@ -131,7 +185,20 @@ class App:
             tk.Checkbutton(f, text=title, variable=var, bg=BG, fg=FG, activebackground=BG,
                            activeforeground=FG, selectcolor=CARD, font=(FONT, 10),
                            command=self.options).pack(side="left", padx=8)
+        f = row()
+        label(f, "Экран субтитров")
+        monitors = ["Активное окно"] + [f"Экран {i}  ·  {w}×{h}" for i, (_, _, w, h)
+                                          in enumerate(self.overlay.monitors.values(), 1)]
+        self.display = ttk.Combobox(f, values=monitors, width=23, state="readonly")
+        self.display.pack(side="left", padx=(0, 10))
+        chosen = prefs.get("monitor")
+        self.display.current(monitors.index(chosen) if chosen in monitors else 0)
+        self.overlay.monitor = self.display.current()
+        self.display.bind("<<ComboboxSelected>>", lambda _: setattr(
+            self.overlay, "monitor", self.display.current()))
         button(f, "Пример", lambda: self.overlay.show("Осторожно! За дверью два противника."))
+        self.live = tk.Label(root, text="", bg=BG, fg=ACCENT, wraplength=620, font=(FONT, 11))
+        self.live.pack(fill="x")
         f = row()
         self.start = button(f, "Начать перевод", self.toggle, True)
         self.start.config(state="disabled")
@@ -188,6 +255,7 @@ class App:
             self.refresh.config(state="normal")
             self.overlay.withdraw()
             self.level = 0
+            self.live.config(text="")
             return
         token = self.token = threading.Event()
         endpoint = self.devices[self.output.current()].id
@@ -202,10 +270,9 @@ class App:
 
         def run():
             try:
-                preview = None
-                if self.accelerated:
-                    preview = lambda a: self.worker.submit(token, a, lang, preview=True)
-                vad = Segmenter(lambda a: self.worker.submit(token, a, lang), preview)
+                vad = Segmenter(lambda a: self.worker.submit(token, a, lang),
+                                lambda a: self.worker.submit(token, a, lang, preview=True),
+                                self.accelerated)
                 def feed(frame):
                     self.level = min(100, abs(frame).max()*350)
                     vad.feed(frame * 0 if self.busy.is_set() else frame)
@@ -257,9 +324,11 @@ class App:
                 if kind == "fatal":
                     messagebox.showerror("Запустите setup.bat", value)
             elif kind == "preview":
+                self.live.config(text=value[2][-110:] + " …")
                 if self.show_subs.get():
                     self.overlay.show(value[2] + " …")
             elif kind == "result":
+                self.live.config(text="")
                 lang, original, translation = value
                 self.history.config(state="normal")
                 self.history.insert("end", f"{lang.upper()}   {original}\n", "source")
@@ -281,7 +350,7 @@ class App:
     def close(self):
         if self.token:
             self.toggle()
-        prefs = dict(lang=self.lang.get(), overlay=self.show_subs.get(),
+        prefs = dict(lang=self.lang.get(), overlay=self.show_subs.get(), monitor=self.display.get(),
                      device=self.devices[self.output.current()].id if self.devices else None)
         try:
             CONFIG.write_text(json.dumps(prefs), "utf8")

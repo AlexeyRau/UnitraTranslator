@@ -5,9 +5,11 @@ from faster_whisper.vad import get_vad_model
 
 
 class Segmenter:
-    def __init__(self, submit, preview=None):
+    def __init__(self, submit, preview=None, accelerated=True):
         self.submit = submit
         self.preview = preview
+        self.interval = 62 if accelerated else 120
+        self.next_preview = self.first = 40 if accelerated else 52
         self.session = get_vad_model().session
         self.h = np.zeros((1, 1, 128), np.float32)
         self.c = np.zeros_like(self.h)
@@ -31,11 +33,13 @@ class Segmenter:
         self.frames.append(frame)
         self.silent = 0 if speech else self.silent + 1
         self.voiced += int(speech)
-        if self.preview and len(self.frames) in (96, 188, 300, 410) and speech and self.voiced >= 24:
+        if self.preview and len(self.frames) >= self.next_preview and speech and self.voiced >= 20:
             self.preview(np.concatenate(self.frames))
+            self.next_preview = len(self.frames) + self.interval
         # Keep short pauses within a sentence. Prefer a breath to a hard cut.
         if self.silent >= 16 or (len(self.frames) >= 245 and self.silent >= 7) or len(self.frames) >= 510:
             if self.voiced >= 7:
                 self.submit(np.concatenate(self.frames))
             self.frames.clear()
+            self.next_preview = self.first
             self.voiced = self.silent = 0

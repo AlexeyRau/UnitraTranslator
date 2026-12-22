@@ -3,6 +3,37 @@ import time
 from unittest.mock import patch
 import tkinter as tk
 import app
+import ctypes
+from ctypes import wintypes as wt
+
+
+def check_overlay(root, overlay):
+    u = overlay.user
+    game = tk.Toplevel(root)
+    game.overrideredirect(True)
+    game.attributes("-topmost", True)
+    game.geometry("500x200+300+800")
+    root.update()
+    before = u.GetForegroundWindow()
+    try:
+        for i, (left, top, width, height) in enumerate(overlay.monitors.values(), 1):
+            overlay.monitor = i
+            overlay.show("Проверка игровых субтитров")
+            root.update()
+            hwnd = u.GetAncestor(overlay.winfo_id(), 2)
+            rect = wt.RECT()
+            u.GetWindowRect(hwnd, ctypes.byref(rect))
+            style = u.GetWindowLongW(hwnd, -20)
+            print("Monitor", i, rect.left, rect.top, rect.right, rect.bottom, hex(style))
+            assert u.IsWindowVisible(hwnd)
+            assert style & 0x08080028 == 0x08080028
+            assert left <= rect.left < rect.right <= left+width
+            assert top <= rect.top < rect.bottom <= top+height
+            assert u.GetForegroundWindow() == before, "Overlay stole focus"
+        overlay.withdraw()
+        overlay.monitor = 0
+    finally:
+        game.destroy()
 
 
 def wait_for(root, condition, seconds=15):
@@ -24,6 +55,7 @@ def check_ui():
         try:
             wait_for(root, lambda: ui.loaded)
             print("Loaded", len(ui.devices), "outputs")
+            check_overlay(root, ui.overlay)
             ui.lang.set("Авто")
             ui.show_subs.set(True)
             ui.entry.insert(0, "Watch out!")

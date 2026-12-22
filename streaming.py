@@ -6,6 +6,8 @@ import queue
 import re
 import threading
 import sys
+os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+os.environ.setdefault("KMP_BLOCKTIME", "0")
 import numpy as np
 import ctranslate2
 import sentencepiece
@@ -15,7 +17,7 @@ ROOT = Path(__file__).resolve().parent / "models"
 MT = ROOT / "game-mt"
 OPUS = ROOT / "opus-en-ru"
 MEDIUM = ROOT / "whisper/models--Systran--faster-whisper-medium/snapshots/08e178d48790749d25932bbc082711ddcfdfbc4f"
-THREADS = min(4, max(1, (os.cpu_count() or 2) // 2))
+THREADS = min(2, max(1, (os.cpu_count() or 2) // 2))
 CALLOUTS = {
     "en": {
         "watch out": "Осторожно!", "look out": "Осторожно!",
@@ -30,6 +32,25 @@ CALLOUTS = {
 }
 
 
+class LiveWhisper(WhisperModel):
+    """Single worker, one utterance at a time. Share identical encoder inputs."""
+    cached = None
+
+    def detect_language(self, *args, **kwargs):
+        # In faster-whisper 1.2.1 the decoder excludes the final padding frame.
+        features = kwargs.get("features")
+        if features is not None and 1 < features.shape[-1] < 3000:
+            kwargs["features"] = features[..., :-1]
+        return super().detect_language(*args, **kwargs)
+
+    def encode(self, features):
+        if self.cached is not None and np.array_equal(self.cached[0], features):
+            return self.cached[1]
+        encoded = super().encode(features)
+        self.cached = features.copy(), encoded
+        return encoded
+
+
 def load_asr():
     model = MEDIUM if (MEDIUM / "tokenizer.json").exists() else ROOT / "whisper/base"
     if sys.platform == "win32" and os.getenv("UNITRA_CPU") != "1":
@@ -40,15 +61,15 @@ def load_asr():
             os.environ["PATH"] = os.pathsep.join([*map(str, bins), os.environ["PATH"]])
             try:
                 if ctranslate2.get_cuda_device_count():
-                    asr = WhisperModel(str(model), device="cuda", compute_type="int8_float16",
+                    asr = LiveWhisper(str(model), device="cuda", compute_type="int8_float16",
                                        local_files_only=True)
                     asr.detect_language(audio=np.zeros(16000, dtype=np.float32))
                     return asr
             except (RuntimeError, ValueError, OSError) as exc:
                 print(f"CUDA unavailable: {exc}")
     # Medium on CPU takes longer than many live utterances.
-    return WhisperModel(str(ROOT / "whisper/base"), device="cpu", compute_type="int8",
-                        cpu_threads=min(6, os.cpu_count() or 2), local_files_only=True)
+    return LiveWhisper(str(ROOT / "whisper/base"), device="cpu", compute_type="int8",
+                       cpu_threads=THREADS, local_files_only=True)
 
 
 def accept_language(scores, selected, seconds):
@@ -80,14 +101,14 @@ class Engine:
         self.sp = sentencepiece.SentencePieceProcessor(model_file=str(MT / "sentencepiece.bpe.model"))
         self.tags = set(json.loads((MT / "shared_vocabulary.json").read_text("utf8")))
 
-    def translate(self, text, lang):
+    def translate(self, text, lang, preview=False):
         key = " ".join(re.findall(r"\w+", text.casefold()))
         command = CALLOUTS.get(lang, {}).get(key)
         if command:
             return command
         if lang == "en":
             tokens = [*self.src.encode(text, out_type=str), "</s>"]
-            result = self.en.translate_batch([tokens], beam_size=5, no_repeat_ngram_size=4,
+            result = self.en.translate_batch([tokens], beam_size=1 if preview else 5, no_repeat_ngram_size=4,
                                              max_decoding_length=180)[0]
             translated = self.tgt.decode(result.hypotheses[0]).strip()
             if re.search("[а-яё]", translated, re.I):
@@ -98,14 +119,14 @@ class Engine:
         tokens = [tag, *self.sp.encode(text, out_type=str), "</s>"]
         pivot = lang == "ar" and len(text.split()) >= 5
         result = self.mt.translate_batch([tokens], target_prefix=[["__en__" if pivot else "__ru__"]],
-                                         beam_size=4, no_repeat_ngram_size=4, max_decoding_length=180)[0]
+                                         beam_size=1 if preview else 4, no_repeat_ngram_size=4, max_decoding_length=180)[0]
         translated = self.sp.decode(result.hypotheses[0][1:]).strip()
-        return self.translate(translated, "en") if pivot and translated else translated
+        return self.translate(translated, "en", preview) if pivot and translated else translated
 
-    def process(self, data, lang):
+    def process(self, data, lang, preview=False):
         if isinstance(data, np.ndarray):
             # transcribe returns a lazy segment generator. Check language before decoding.
-            segments, info = self.asr.transcribe(data, language=None, beam_size=4,
+            segments, info = self.asr.transcribe(data, language=None, beam_size=1 if preview else 4,
                 temperature=0, condition_on_previous_text=False, without_timestamps=True,
                 no_repeat_ngram_size=4)
             if not accept_language(info.all_language_probs, lang, len(data)/16000):
@@ -124,7 +145,7 @@ class Engine:
                     raise ValueError("Текст не найден")
             text = data.strip()
         if text:
-            return lang, text, self.translate(text, lang)
+            return lang, text, self.translate(text, lang, preview)
 
 
 class Worker(threading.Thread):
@@ -132,9 +153,10 @@ class Worker(threading.Thread):
         super().__init__(daemon=True)
         self.events = events
         self.jobs = queue.Queue(maxsize=3)
+        self.busy = threading.Event()
 
     def submit(self, token, data, lang, preview=False):
-        if preview and not self.jobs.empty():
+        if preview and (self.busy.is_set() or not self.jobs.empty()):
             return
         try:
             self.jobs.put_nowait((token, data, lang, preview))
@@ -153,8 +175,11 @@ class Worker(threading.Thread):
             if (token and token.is_set()) or (preview and not self.jobs.empty()):
                 continue
             try:
-                result = engine.process(data, lang)
-                if result and (not preview or self.jobs.empty()):
+                self.busy.set()
+                result = engine.process(data, lang, preview)
+                if result:
                     self.events.put((token, "preview" if preview else "result", result))
             except Exception as exc:
                 self.events.put((token, "warning", str(exc)))
+            finally:
+                self.busy.clear()
