@@ -56,6 +56,15 @@ def check_ui():
             wait_for(root, lambda: ui.loaded)
             print("Loaded", len(ui.devices), "outputs")
             check_overlay(root, ui.overlay)
+            ui.open_reply()
+            ui.target.set("Арабский")
+            ui.draft.insert("1.0", "Привет, как дела?")
+            ui.send_reply()
+            wait_for(root, lambda: not ui.reply_busy)
+            answer = ui.answer.get("1.0", "end")
+            assert any("\u0600" <= ch <= "\u06ff" for ch in answer), answer
+            print("RU -> AR", answer.strip())
+            ui.reply.withdraw()
             ui.lang.set("Авто")
             ui.show_subs.set(True)
             ui.entry.insert(0, "Watch out!")
@@ -65,10 +74,20 @@ def check_ui():
             assert ui.history.get("1.0", "end").strip()
             assert ui.start.winfo_x() >= 0
             assert ui.status.winfo_width() > 100
+            ui.output.current(0)
             ui.toggle()
             wait_for(root, lambda: "Слушаю" in ui.status.cget("text"))
             first = ui.token
             ui.toggle()
+            for i, d in enumerate(ui.devices):
+                if isinstance(d, app.process_audio.Source) and d.name == "Discord.exe":
+                    ui.output.current(i)
+                    ui.toggle()
+                    wait_for(root, lambda: "Слушаю" in ui.status.cget("text"))
+                    print("Discord capture OK")
+                    ui.toggle()
+                    ui.output.current(0)
+                    break
             assert first.is_set()
             ui.events.put((first, "result", ("en", "late", "late")))
             ui.toggle()

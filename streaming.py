@@ -75,13 +75,15 @@ def load_asr():
 def accept_language(scores, selected, seconds):
     """Reject ambiguous fragments before decoding, even in manual mode."""
     lang, confidence = scores[0]
-    if lang == "ru" or (selected and selected != lang):
+    if seconds < 0.20:
         return False
     ru = dict(scores).get("ru", 0)
-    if ru >= 0.12 or seconds < 0.55:
+    if selected:
+        # A manual choice overrides uncertain guesses, except likely Russian speech.
+        return ru < 0.35 and not (lang == "ru" and confidence >= 0.2)
+    if lang == "ru" or ru >= 0.12:
         return False
-    threshold = 0.80 if seconds < 1.5 else 0.55
-    return confidence >= threshold - (0.12 if selected else 0)
+    return confidence >= (0.47 if seconds < 1.5 else 0.40)
 
 
 class Engine:
@@ -123,17 +125,42 @@ class Engine:
         translated = self.sp.decode(result.hypotheses[0][1:]).strip()
         return self.translate(translated, "en", preview) if pivot and translated else translated
 
+    def from_russian(self, text, target):
+        prefix = f"__{target}__"
+        if prefix not in self.tags or target == "ru":
+            raise ValueError("Выберите язык перевода")
+        pieces = self.sp.encode(text, out_type=str)
+        if len(pieces) > 360:
+            raise ValueError("Слишком длинное сообщение. Разделите его на части.")
+        result = self.mt.translate_batch([["__ru__", *pieces, "</s>"]],
+                target_prefix=[[prefix]], beam_size=5, max_decoding_length=512)[0]
+        tokens = result.hypotheses[0][1:]
+        if not tokens or len(tokens) >= 510:
+            raise ValueError("Попробуйте перевести сообщение по частям.")
+        return self.sp.decode(tokens).strip()
+
     def process(self, data, lang, preview=False):
         if isinstance(data, np.ndarray):
+            peak = float(np.max(np.abs(data)))
+            if 0.0005 < peak < 0.18:
+                data = data * min(8.0, 0.18 / peak)
             # transcribe returns a lazy segment generator. Check language before decoding.
-            segments, info = self.asr.transcribe(data, language=None, beam_size=1 if preview else 4,
+            options = dict(beam_size=1 if preview else 4,
                 temperature=0, condition_on_previous_text=False, without_timestamps=True,
                 no_repeat_ngram_size=4)
+            segments, info = self.asr.transcribe(data, language=None, **options)
             if not accept_language(info.all_language_probs, lang, len(data)/16000):
+                self.skip = ("Русская речь пропущена" if info.language == "ru" else
+                             "Неясный язык. Выберите язык собеседника вручную.")
                 return None
-            lang = info.language
+            if lang and info.language != lang:
+                segments, _ = self.asr.transcribe(data, language=lang, **options)
+            self.skip = "Речь неразборчива. Проверьте громкость и источник."
+            short = len(data) < 24000
+            lang = lang or info.language
             text = " ".join(s.text.strip() for s in segments
-                            if s.avg_logprob > -1 and s.no_speech_prob < 0.75)
+                            if s.avg_logprob > (-1.35 if short or lang == "ar" else -1.05)
+                            and (s.no_speech_prob < 0.85 or s.avg_logprob > -0.55))
             if lang not in {"uk", "bg", "sr", "mk", "kk", "be", "mn", "tg"} and re.search(
                     r"[а-яё]{3}", text, re.I):
                 return None
@@ -152,16 +179,18 @@ class Worker(threading.Thread):
     def __init__(self, events):
         super().__init__(daemon=True)
         self.events = events
-        self.jobs = queue.Queue(maxsize=3)
+        self.jobs = queue.Queue(maxsize=6)
         self.busy = threading.Event()
 
-    def submit(self, token, data, lang, preview=False):
+    def submit(self, token, data, lang, preview=False, outgoing=False):
         if preview and (self.busy.is_set() or not self.jobs.empty()):
             return
         try:
-            self.jobs.put_nowait((token, data, lang, preview))
+            self.jobs.put_nowait((token, data, lang, preview, outgoing))
         except queue.Full:
             self.events.put((token, "warning", "Очередь заполнена, пропуск фразы"))
+            return False
+        return True
 
     def run(self):
         try:
@@ -171,15 +200,20 @@ class Worker(threading.Thread):
             return
         self.events.put((None, "loaded", engine.asr.model.device.upper()))
         while True:
-            token, data, lang, preview = self.jobs.get()
+            token, data, lang, preview, outgoing = self.jobs.get()
             if (token and token.is_set()) or (preview and not self.jobs.empty()):
                 continue
             try:
                 self.busy.set()
+                if outgoing:
+                    self.events.put((None, "outgoing", engine.from_russian(data, lang)))
+                    continue
                 result = engine.process(data, lang, preview)
                 if result:
                     self.events.put((token, "preview" if preview else "result", result))
+                elif token and not preview:
+                    self.events.put((token, "skipped", engine.skip))
             except Exception as exc:
-                self.events.put((token, "warning", str(exc)))
+                self.events.put((token, "text_error" if outgoing else "warning", str(exc)))
             finally:
                 self.busy.clear()

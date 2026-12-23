@@ -8,3 +8,6 @@ __pycache__/
 *.log
 *.part
 .env
+dist/
+Unitra.exe
+*.tar.gz

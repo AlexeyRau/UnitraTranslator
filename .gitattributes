@@ -4,3 +4,4 @@
 *.py text eol=lf
 *.wav binary
 *.gz binary
+*.cmd text eol=crlf

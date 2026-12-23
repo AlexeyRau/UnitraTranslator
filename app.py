@@ -9,6 +9,7 @@ import time
 import tkinter as tk
 from tkinter import ttk, messagebox
 import audio
+import process_audio
 from streaming import Worker
 from vad import Segmenter
 
@@ -135,8 +136,8 @@ class App:
         self.root = root
         root.title("Unitra  •  Игровой переводчик")
         root.configure(bg=BG, padx=24, pady=20)
-        root.geometry("800x600")
-        root.minsize(680, 500)
+        root.geometry("820x675")
+        root.minsize(720, 575)
         self.overlay = Overlay(root)
         self.events = queue.Queue()
         self.worker = Worker(self.events)
@@ -171,9 +172,10 @@ class App:
         header = row()
         label(header, "Unitra", 21, ACCENT)
         label(header, "Игровые субтитры   /   Перевод на русский", 12, FG)
-        label(row(), "Выберите наушники или динамики, в которые выводится голосовой чат.")
+        label(row(), "Источник звука   •   Для голосового чата выберите Discord, для всех звуков — наушники.")
         f = row()
         self.output = ttk.Combobox(f, state="readonly", font=(FONT, 11))
+        self.missing_source = None
         self.output.pack(side="left", fill="x", expand=True, padx=(0, 10))
         self.refresh = button(f, "Обновить", self.scan)
         f = row()
@@ -207,10 +209,17 @@ class App:
         self.status = label(f, "Загрузка локальных моделей…", 10, ACCENT)
         self.status.config(wraplength=365, justify="left")
         f = row()
+        self.outgoing = button(f, "С русского…", self.open_reply, True)
+        self.reply = None
+        self.target = tk.StringVar(value=prefs.get("target", "Английский"))
+        if self.target.get() not in list(LANGS)[1:]:
+            self.target.set("Английский")
+        self.reply_busy = False
+        self.outgoing.config(state="disabled")
         self.entry = ttk.Entry(f, font=(FONT, 11))
         self.entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
         self.entry.bind("<Return>", lambda e: self.manual())
-        self.chat = button(f, "Перевести текст", self.manual)
+        self.chat = button(f, "На русский", self.manual)
         self.screen = button(f, "Область экрана", self.pick)
         self.chat.config(state="disabled")
         self.screen.config(state="disabled")
@@ -225,14 +234,30 @@ class App:
         self.pump()
 
     def scan(self, preferred=None):
+        if preferred is None and self.output.current() >= 0:
+            preferred = self.devices[self.output.current()].id
+        preferred = preferred or self.missing_source
+        self.missing_source = None
         try:
             self.devices = audio.devices()
         except Exception as exc:
             self.devices = []
             self.status.config(text=str(exc))
-        self.output["values"] = [f"{i+1}. {d.name}" for i, d in enumerate(self.devices)]
+        try:
+            apps = [process_audio.Source(name, pid) for name, pid in process_audio.applications()]
+        except OSError:
+            apps = []
+        self.devices.extend(apps)
+        self.output["values"] = [d.label if isinstance(d, process_audio.Source)
+                                 else f"Все звуки  ·  {d.name}" for d in self.devices]
         if self.devices:
-            self.output.current(next((i for i,d in enumerate(self.devices) if d.id == preferred), 0))
+            found = next((i for i,d in enumerate(self.devices) if d.id == preferred), None)
+            if found is None and str(preferred).startswith("app:"):
+                self.output.set("")
+                self.missing_source = preferred
+                self.status.config(text="Откройте приложение и нажмите «Обновить»")
+            else:
+                self.output.current(found or 0)
         else:
             self.output.set("")
             self.status.config(text="Нет доступных выходов Windows")
@@ -241,7 +266,8 @@ class App:
     def options(self):
         if not self.show_subs.get():
             self.overlay.withdraw()
-        if self.voice.get():
+        if self.voice.get() and self.output.current() >= 0 and not isinstance(
+                self.devices[self.output.current()], process_audio.Source):
             self.status.config(text="Во время озвучки захват приостанавливается")
 
     def toggle(self):
@@ -258,12 +284,18 @@ class App:
             self.live.config(text="")
             return
         token = self.token = threading.Event()
-        endpoint = self.devices[self.output.current()].id
+        if self.output.current() < 0:
+            self.token = None
+            self.status.config(text="Выберите источник звука")
+            return
+        source = self.devices[self.output.current()]
+        isolated = isinstance(source, process_audio.Source)
         lang = LANGS[self.lang.get()]
         for control in (self.lang, self.output, self.refresh):
             control.config(state="disabled")
         self.start.config(text="Остановить")
         self.status.config(text="Подключение…")
+        self.signal_at = time.monotonic()
 
         def notify(kind, value):
             self.events.put((token, kind, value))
@@ -275,11 +307,57 @@ class App:
                                 self.accelerated)
                 def feed(frame):
                     self.level = min(100, abs(frame).max()*350)
-                    vad.feed(frame * 0 if self.busy.is_set() else frame)
-                audio.capture(endpoint, token, feed, notify)
+                    if self.level > 0.1:
+                        self.signal_at = time.monotonic()
+                    vad.feed(frame * 0 if not isolated and self.busy.is_set() else frame)
+                if isolated:
+                    process_audio.capture(source.pid, token, feed, notify)
+                else:
+                    audio.capture(source.id, token, feed, notify)
             except Exception as exc:
                 notify("error", str(exc))
         threading.Thread(target=run, daemon=True).start()
+
+    def open_reply(self):
+        if self.reply and self.reply.winfo_exists():
+            self.reply.deiconify()
+            self.reply.lift()
+            return
+        dialog = self.reply = tk.Toplevel(self.root, bg=BG, padx=20, pady=18)
+        dialog.title("Unitra • Написать ответ")
+        dialog.protocol("WM_DELETE_WINDOW", dialog.withdraw)
+        tk.Label(dialog, text="Русский  →", fg=FG, bg=BG, font=(FONT, 11)).grid(row=0, column=0)
+        ttk.Combobox(dialog, values=list(LANGS)[1:], textvariable=self.target,
+                     state="readonly").grid(row=0, column=1, sticky="w")
+        self.draft = tk.Text(dialog, wrap="word", height=5, width=54, font=(FONT, 12))
+        self.draft.grid(row=1, column=0, columnspan=3, pady=12)
+        self.draft.focus_set()
+        self.draft.bind("<Control-Return>", lambda e: self.send_reply())
+        self.translate_reply = ttk.Button(dialog, text="Перевести", command=self.send_reply)
+        self.translate_reply.grid(row=0, column=2, sticky="e")
+        self.answer = tk.Text(dialog, wrap="word", height=5, width=54, font=(FONT, 12),
+                              bg=CARD, fg=FG, state="disabled")
+        self.answer.grid(row=2, column=0, columnspan=3)
+        self.reply_status = tk.Label(dialog, text="Введите сообщение по-русски", bg=BG,
+                                     fg=ACCENT, wraplength=320)
+        self.reply_status.grid(row=3, column=0, columnspan=2, sticky="w")
+        self.copy = ttk.Button(dialog, text="Копировать", state="disabled", command=self.copy_reply)
+        self.copy.grid(row=3, column=2, sticky="e", pady=(12, 0))
+
+    def send_reply(self):
+        text = self.draft.get("1.0", "end").strip()
+        if text and not self.reply_busy:
+            self.reply_busy = self.worker.submit(None, text, LANGS[self.target.get()], outgoing=True)
+            self.reply_status.config(text="Перевожу…" if self.reply_busy else "Очередь занята, повторите")
+            self.copy.config(state="disabled")
+            if self.reply_busy:
+                self.translate_reply.config(state="disabled")
+        return "break"
+
+    def copy_reply(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self.answer.get("1.0", "end-1c"))
+        self.reply_status.config(text="Скопировано")
 
     def manual(self, image=None):
         if not self.loaded:
@@ -303,12 +381,17 @@ class App:
 
     def pump(self):
         self.meter["value"] = self.level
+        if self.token and time.monotonic() - self.signal_at > 8:
+            self.status.config(text="Нет звука. Проверьте источник и громкость.")
+        elif self.token and self.status.cget("text").startswith("Нет звука."):
+            self.status.config(text="Слушаю выбранный источник")
         while not self.events.empty():
             token, kind, value = self.events.get()
             if token and token is not self.token:
                 continue
             if kind == "loaded":
                 self.loaded = True
+                self.outgoing.config(state="normal")
                 self.accelerated = value == "CUDA"
                 self.chat.config(state="normal")
                 self.screen.config(state="normal")
@@ -316,7 +399,20 @@ class App:
                     self.start.config(state="normal")
                     self.status.config(text=f"Готово  •  локально  •  {value}")
             elif kind == "ready":
-                self.status.config(text="Слушаю звук игры")
+                self.status.config(text="Слушаю выбранный источник")
+            elif kind in ("outgoing", "text_error"):
+                self.reply_busy = False
+                self.translate_reply.config(state="normal")
+                self.answer.config(state="normal")
+                self.answer.delete("1.0", "end")
+                if kind == "outgoing":
+                    self.answer.insert("1.0", value)
+                    self.copy.config(state="normal")
+                self.answer.config(state="disabled")
+                self.reply_status.config(text="Готово" if kind == "outgoing" else value)
+            elif kind == "skipped":
+                self.live.config(text="")
+                self.status.config(text=value)
             elif kind in ("error", "fatal", "warning"):
                 if kind == "error":
                     self.toggle()
@@ -351,7 +447,8 @@ class App:
         if self.token:
             self.toggle()
         prefs = dict(lang=self.lang.get(), overlay=self.show_subs.get(), monitor=self.display.get(),
-                     device=self.devices[self.output.current()].id if self.devices else None)
+                     target=self.target.get(),
+                     device=self.devices[self.output.current()].id if self.output.current() >= 0 else self.missing_source)
         try:
             CONFIG.write_text(json.dumps(prefs), "utf8")
         finally:
